@@ -303,10 +303,12 @@ removes the question.
 
 ## Known limits
 
-- **Linux guests only, on an x86_64 Linux host with KVM.** The hypervisor is
-  behind an interface so that macOS guests can follow. Those need Apple
-  hardware and Apple's Virtualization framework. Windows guests can follow
-  too. Neither is here yet.
+- **Linux guests only, on an x86_64 Linux host with KVM or a Mac with Apple
+  silicon.** On a Mac, desks run under Apple's Virtualization framework
+  (backend `vz`): ARM Alpine, raw disks cloned on APFS, the agent on each
+  desk's ISO, and the hollow binary must be signed with the
+  `com.apple.security.virtualization` entitlement. macOS and Windows guests
+  can follow; neither is here yet.
 - **Desks do not survive the host.** A desk is a running VM and nothing else.
   Restarting or upgrading hollow stops them. Persistent homes are the next
   thing to add.
@@ -328,6 +330,6 @@ client                a Go client for the API, with multi-address failover
 secrets               the secret command (set, ls, rm, import), shared with bangboo
 internal/host         the daemon: token, listeners, desks, the vault, the API server, the live view, the embedded agent
 internal/image        golden images: download, verify, provision, flatten, clean up
-internal/backend      the hypervisor interface, and qemu/ behind it
+internal/backend      the hypervisor interface, qemu/ (Linux, KVM) and vz/ (macOS) behind it
 internal/agent        what the agent does: capture, input, windows, browser, exec, files, record, stream
 ```

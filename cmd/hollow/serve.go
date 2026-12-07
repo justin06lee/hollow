@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -16,7 +17,6 @@ import (
 
 	"github.com/justin06lee/hollow/api"
 	"github.com/justin06lee/hollow/client"
-	"github.com/justin06lee/hollow/internal/backend/qemu"
 	"github.com/justin06lee/hollow/internal/host"
 	"github.com/justin06lee/hollow/internal/image"
 )
@@ -46,6 +46,7 @@ func cmdServe(ctx context.Context, args []string) error {
 	advertise := fs.String("advertise", os.Getenv("HOLLOW_ADVERTISE"), "a URL to put first in connect codes, when clients reach this host by a name")
 	idle := fs.Duration("idle", envDuration("HOLLOW_IDLE", 0), "stop desks nobody has used for this long (0: never)")
 	quiet := fs.Bool("quiet", false, "print nothing but errors")
+	withStdin := fs.Bool("with-stdin", false, "stop when stdin closes: for a program that starts this host and owns its life")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: hollow serve [flags]\n\nRuns the host. It listens on loopback and on every overlay-network address\nthis machine has — makima, Tailscale, WireGuard — and nowhere else, and\nnotices when those come and go. --addr replaces that with exactly what you say.")
 		fs.PrintDefaults()
@@ -59,7 +60,7 @@ func cmdServe(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("token: %w", err)
 	}
-	b := qemu.New()
+	b := newBackend()
 	backendErr := b.Check()
 	images := image.New(filepath.Join(dir, "images"), b)
 
@@ -115,6 +116,17 @@ func cmdServe(ctx context.Context, args []string) error {
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go desks.Reap(rctx, *idle)
+	if *withStdin {
+		// the program that started this holds stdin open while it wants it;
+		// when it goes, however it goes, the desks and this go with it
+		sctx, stop := context.WithCancel(ctx)
+		defer stop()
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			stop()
+		}()
+		ctx = sctx
+	}
 
 	if !*quiet {
 		fmt.Printf("\nhollow %s — %s\n\n", version, host.Hostname())
@@ -124,7 +136,7 @@ func cmdServe(ctx context.Context, args []string) error {
 			fmt.Printf("  backend    %s — unavailable: %v\n", b.Name(), backendErr)
 			fmt.Printf("             the API is up, but no desk can start here\n")
 		} else {
-			fmt.Printf("  backend    %s with kvm\n", b.Name())
+			fmt.Printf("  backend    %s\n", b.Name())
 		}
 		for _, img := range images.List() {
 			fmt.Printf("  image      %-7s %s\n", img.OS, imageLine(img))

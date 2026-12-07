@@ -17,7 +17,7 @@ type Spec struct {
 	// Dir is the VM's working directory: pid file, control socket, logs.
 	Dir string
 
-	// Disk is the qcow2 to boot.
+	// Disk is the disk to boot, in the backend's own format (DiskExt).
 	Disk string
 
 	// ISO, if set, is attached as a CD-ROM. It is how a desk learns what it
@@ -63,4 +63,30 @@ type Backend interface {
 	// Start boots a VM. It returns once the process is running, not once
 	// the guest is up.
 	Start(ctx context.Context, spec Spec) (VM, error)
+
+	// DiskExt is the extension of the backend's disks: "qcow2", "img".
+	DiskExt() string
+
+	// CreateOverlay makes path a copy-on-write disk on top of base. sizeGB
+	// of 0 keeps the base's size; larger grows the virtual disk, which the
+	// guest's first boot is expected to notice.
+	CreateOverlay(base, path string, sizeGB int) error
+
+	// Flatten writes src at dst as a disk that stands on its own.
+	Flatten(ctx context.Context, src, dst string) error
+
+	// Base is the stock cloud image golden disks are built from.
+	Base() Base
+
+	// AgentOnISO says the guest cannot fetch its agent from the host's
+	// loopback, so each desk's ISO carries it.
+	AgentOnISO() bool
+}
+
+// Base is a stock cloud image: where it is, and how to turn what was
+// downloaded into a disk of the backend's format (nil: it already is one).
+type Base struct {
+	File   string
+	URL    string
+	Unpack func(downloaded, disk string) error
 }

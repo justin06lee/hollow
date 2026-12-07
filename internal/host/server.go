@@ -458,7 +458,7 @@ func (s *Server) handleSecretDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAgentBinary(w http.ResponseWriter, r *http.Request) {
-	data, err := AgentBinary("linux", "amd64")
+	data, err := AgentBinary("linux", runtime.GOARCH)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err)
 		return
