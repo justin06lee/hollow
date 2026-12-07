@@ -25,15 +25,9 @@ import (
 
 	"github.com/justin06lee/hollow/api"
 	"github.com/justin06lee/hollow/internal/backend"
-	"github.com/justin06lee/hollow/internal/backend/qemu"
 )
 
 const (
-	// Alpine's "generic" cloud image: BIOS boot, cloud-init, x86_64.
-	alpineBranch = "v3.24"
-	alpineFile   = "generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2"
-	alpineURL    = "https://dl-cdn.alpinelinux.org/alpine/" + alpineBranch + "/releases/cloud/" + alpineFile
-
 	// The golden disk's virtual size. Sparse, so this costs nothing until a
 	// desk writes to it; cloud-init grows the filesystem into it on the
 	// provisioning boot.
@@ -80,7 +74,7 @@ func New(dir string, b backend.Backend) *Manager {
 			rec.Recipe = 1
 		}
 		if rec.Golden == "" {
-			rec.Golden = "golden.qcow2"
+			rec.Golden = "golden." + b.DiskExt()
 		}
 		switch rec.State {
 		case api.ImagePulling, api.ImageProvisioning:
@@ -92,7 +86,7 @@ func New(dir string, b backend.Backend) *Manager {
 				rec.Error = ""
 			}
 		}
-		if rec.State == api.ImageReady {
+		if rec.State == api.ImageReady && b.DiskExt() == "qcow2" {
 			repairBacking(m.osDir(osName), rec.Golden)
 		}
 		m.images[osName] = rec
@@ -139,7 +133,7 @@ func (m *Manager) statePath(osName string) string {
 	return filepath.Join(m.osDir(osName), "state.json")
 }
 func (m *Manager) basePath(osName string) string {
-	return filepath.Join(m.osDir(osName), "base-"+alpineFile)
+	return filepath.Join(m.osDir(osName), "base-"+m.backend.Base().File)
 }
 
 func (m *Manager) view(rec *record) api.Image {
@@ -273,6 +267,7 @@ func (m *Manager) GC() {
 	}
 	m.mu.Unlock()
 
+	baseName := "base-" + m.backend.Base().File
 	for _, k := range dirs {
 		entries, err := os.ReadDir(k.dir)
 		if err != nil {
@@ -283,7 +278,7 @@ func (m *Manager) GC() {
 			name := e.Name()
 			path := filepath.Join(k.dir, name)
 			switch {
-			case strings.HasPrefix(name, "golden") && strings.HasSuffix(name, ".qcow2"):
+			case strings.HasPrefix(name, "golden") && (strings.HasSuffix(name, ".qcow2") || strings.HasSuffix(name, ".img")):
 				if name == k.golden || inUse[path] {
 					if name == "golden.qcow2" {
 						legacyGolden = true
@@ -291,9 +286,9 @@ func (m *Manager) GC() {
 					continue
 				}
 				os.Remove(path)
-			case name == "build.qcow2" || name == "build" || name == "seed.iso":
+			case strings.HasPrefix(name, "build.") || name == "build" || name == "seed.iso":
 				os.RemoveAll(path)
-			case strings.HasPrefix(name, "base-") && name != "base-"+alpineFile:
+			case strings.HasPrefix(name, "base-") && name != baseName && name != baseName+".disk":
 				os.Remove(path)
 			}
 		}
@@ -312,10 +307,11 @@ func (m *Manager) pullLinux(ctx context.Context) error {
 	osName := OSLinux
 	dir := m.osDir(osName)
 	base := m.basePath(osName)
+	src := m.backend.Base()
 	report := m.progress(osName, api.ImagePulling)
 
 	report("fetching checksum")
-	want, err := fetchSHA512(ctx, alpineURL+".sha512")
+	want, err := fetchSHA512(ctx, src.URL+".sha512")
 	if err != nil {
 		return fmt.Errorf("checksum: %w", err)
 	}
@@ -333,16 +329,29 @@ func (m *Manager) pullLinux(ctx context.Context) error {
 	}
 	if have != want {
 		report("downloading alpine")
-		if err := download(ctx, alpineURL, base, want, report); err != nil {
+		if err := download(ctx, src.URL, base, want, report); err != nil {
 			return fmt.Errorf("download: %w", err)
+		}
+		os.Remove(base + ".disk")
+	}
+	// A download that isn't a disk yet (an archive) is unpacked once, beside it.
+	disk := base
+	if src.Unpack != nil {
+		disk = base + ".disk"
+		if !fileExists(disk) {
+			report("unpacking alpine")
+			if err := src.Unpack(base, disk); err != nil {
+				os.Remove(disk)
+				return fmt.Errorf("unpack: %w", err)
+			}
 		}
 	}
 
 	report = m.progress(osName, api.ImageProvisioning)
 	report("preparing the first boot")
-	build := filepath.Join(dir, "build.qcow2")
+	build := filepath.Join(dir, "build."+m.backend.DiskExt())
 	os.Remove(build)
-	if err := qemu.CreateOverlay(base, build, goldenSizeGB); err != nil {
+	if err := m.backend.CreateOverlay(disk, build, goldenSizeGB); err != nil {
 		return err
 	}
 	defer os.Remove(build)
@@ -410,10 +419,10 @@ wait:
 	// Flatten: a golden disk that stands alone does not care what happens
 	// to the base it was made from.
 	report("finishing: flattening the disk")
-	name := fmt.Sprintf("golden-%d.qcow2", time.Now().Unix())
-	if out, err := exec.CommandContext(ctx, "qemu-img", "convert", "-O", "qcow2", build, filepath.Join(dir, name)).CombinedOutput(); err != nil {
+	name := fmt.Sprintf("golden-%d.%s", time.Now().Unix(), m.backend.DiskExt())
+	if err := m.backend.Flatten(ctx, build, filepath.Join(dir, name)); err != nil {
 		os.Remove(filepath.Join(dir, name))
-		return fmt.Errorf("qemu-img convert: %s", strings.TrimSpace(string(out)))
+		return err
 	}
 	size := int64(0)
 	if st, err := os.Stat(filepath.Join(dir, name)); err == nil {

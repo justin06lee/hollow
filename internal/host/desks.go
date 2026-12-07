@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -19,7 +20,6 @@ import (
 
 	"github.com/justin06lee/hollow/api"
 	"github.com/justin06lee/hollow/internal/backend"
-	"github.com/justin06lee/hollow/internal/backend/qemu"
 	"github.com/justin06lee/hollow/internal/image"
 )
 
@@ -301,8 +301,8 @@ func (d *Desks) Create(spec api.DeskSpec) (api.Desk, error) {
 		return api.Desk{}, err
 	}
 
-	disk := filepath.Join(dir, "disk.qcow2")
-	if err := qemu.CreateOverlay(golden, disk, 0); err != nil {
+	disk := filepath.Join(dir, "disk."+d.backend.DiskExt())
+	if err := d.backend.CreateOverlay(golden, disk, 0); err != nil {
 		return fail(err)
 	}
 	port, err := backend.FreePort()
@@ -312,7 +312,16 @@ func (d *Desks) Create(spec api.DeskSpec) (api.Desk, error) {
 	env := fmt.Sprintf("HOLLOW_HOST=%s\nHOLLOW_PORT=%d\nHOLLOW_WIDTH=%d\nHOLLOW_HEIGHT=%d\nHOLLOW_DESK=%s\nHOLLOW_NAME=%s\nHOLLOW_AGENT_KEY=%s\n",
 		guestHost, d.port, spec.Width, spec.Height, id, name, key)
 	iso := filepath.Join(dir, "hollow.iso")
-	if err := image.WriteISO(iso, "hollow", map[string][]byte{"hollow.env": []byte(env)}); err != nil {
+	files := map[string][]byte{"hollow.env": []byte(env)}
+	// a guest that can't reach the host's loopback finds its agent here
+	if d.backend.AgentOnISO() {
+		agent, err := AgentBinary("linux", runtime.GOARCH)
+		if err != nil {
+			return fail(err)
+		}
+		files["hollow-agent"] = agent
+	}
+	if err := image.WriteISO(iso, "hollow", files); err != nil {
 		return fail(err)
 	}
 

@@ -197,6 +197,28 @@ func qmpCommand(sock, command string) error {
 	return nil
 }
 
+// Alpine's "generic" cloud image: BIOS boot, cloud-init, x86_64.
+const (
+	alpineFile = "generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2"
+	alpineURL  = "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/" + alpineFile
+)
+
+func (b *Backend) DiskExt() string    { return "qcow2" }
+func (b *Backend) AgentOnISO() bool   { return false }
+func (b *Backend) Base() backend.Base { return backend.Base{File: alpineFile, URL: alpineURL} }
+
+func (b *Backend) CreateOverlay(base, path string, sizeGB int) error {
+	return CreateOverlay(base, path, sizeGB)
+}
+
+// Flatten copies src into a qcow2 with no backing file.
+func (b *Backend) Flatten(ctx context.Context, src, dst string) error {
+	if out, err := exec.CommandContext(ctx, "qemu-img", "convert", "-O", "qcow2", src, dst).CombinedOutput(); err != nil {
+		return fmt.Errorf("qemu-img convert: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 // CreateOverlay makes a copy-on-write disk on top of base. sizeGB of 0 keeps
 // the base's size; larger grows the virtual disk, which the guest's first boot
 // is expected to notice.

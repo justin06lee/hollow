@@ -21,6 +21,11 @@ cat > /root/hollow-provision.sh <<'BODY'
 set -eu
 echo "hollow: provisioning alpine $(cat /etc/alpine-release)"
 
+# A guest with no clock device (Apple's Virtualization framework has none)
+# starts in 1970, and every TLS certificate looks invalid; set it first.
+echo "hollow: setting the clock"
+timeout 20 ntpd -nqp pool.ntp.org >/dev/null 2>&1 || timeout 20 ntpd -nqp time.apple.com >/dev/null 2>&1 || true
+
 if ! grep -q '^[^#].*/community' /etc/apk/repositories; then
 	v=$(cut -d. -f1,2 /etc/alpine-release)
 	echo "https://dl-cdn.alpinelinux.org/alpine/v$v/community" >> /etc/apk/repositories
@@ -74,11 +79,16 @@ done
 xsetroot -solid '#1b1e2b' || true
 openbox >/tmp/openbox.log 2>&1 &
 
-url="http://$HOLLOW_HOST:$HOLLOW_PORT/v1/agent/hollow-agent"
-while ! curl -fsS --max-time 30 "$url" -o "$HOME/bin/hollow-agent.tmp"; do
-	echo "waiting for $url"
-	sleep 1
-done
+if [ -f /etc/hollow/hollow-agent ]; then
+	# a host the guest can't reach on its loopback put the agent on the ISO
+	cp /etc/hollow/hollow-agent "$HOME/bin/hollow-agent.tmp"
+else
+	url="http://$HOLLOW_HOST:$HOLLOW_PORT/v1/agent/hollow-agent"
+	while ! curl -fsS --max-time 30 "$url" -o "$HOME/bin/hollow-agent.tmp"; do
+		echo "waiting for $url"
+		sleep 1
+	done
+fi
 mv "$HOME/bin/hollow-agent.tmp" "$HOME/bin/hollow-agent"
 chmod 755 "$HOME/bin/hollow-agent"
 exec "$HOME/bin/hollow-agent" -listen 0.0.0.0:7000 -display :0
@@ -109,12 +119,20 @@ start_pre() {
 			if [ -f /mnt/hollow/hollow.env ]; then
 				cp /mnt/hollow/hollow.env /etc/hollow/desk.env
 				chmod 644 /etc/hollow/desk.env
+				rm -f /etc/hollow/hollow-agent
+				if [ -f /mnt/hollow/hollow-agent ]; then
+					cp /mnt/hollow/hollow-agent /etc/hollow/hollow-agent
+					chmod 755 /etc/hollow/hollow-agent
+				fi
 				umount /mnt/hollow
 				break
 			fi
 			umount /mnt/hollow
 		fi
 	done
+	# no clock device under Apple's Virtualization framework: the time,
+	# before anything checks a certificate
+	timeout 10 ntpd -nqp pool.ntp.org >/dev/null 2>&1 || true
 	touch /var/log/hollow-session.log
 	chown bot:bot /var/log/hollow-session.log
 
@@ -135,8 +153,11 @@ start_pre() {
 }
 SERVICE
 chmod 755 /etc/init.d/hollow
-rc-update add hollow default
-rc-update add dbus default || true
+# what rc-update does, by hand when it won't (Alpine's aarch64 cloud image
+# says "Data consistency error")
+rc-update add hollow default || ln -sf /etc/init.d/hollow /etc/runlevels/default/hollow
+rc-update add dbus default || ln -sf /etc/init.d/dbus /etc/runlevels/default/dbus || true
+[ -e /etc/runlevels/default/hollow ]
 
 echo "hollow: retiring cloud-init"
 mkdir -p /etc/cloud
@@ -144,11 +165,15 @@ touch /etc/cloud/cloud-init.disabled
 echo "hollow: done"
 BODY
 
+# the host reads the console: a serial port under QEMU, a virtio console
+# under Apple's Virtualization framework
+CON=/dev/ttyS0
+[ -c /dev/hvc0 ] && CON=/dev/hvc0
 if sh /root/hollow-provision.sh > /root/hollow-provision.log 2>&1; then
-	echo "HOLLOW-PROVISION-OK" > /dev/ttyS0
+	echo "HOLLOW-PROVISION-OK" > $CON
 else
-	echo "HOLLOW-PROVISION-FAILED (see /root/hollow-provision.log)" > /dev/ttyS0
-	tail -n 40 /root/hollow-provision.log > /dev/ttyS0
+	echo "HOLLOW-PROVISION-FAILED (see /root/hollow-provision.log)" > $CON
+	tail -n 40 /root/hollow-provision.log > $CON
 fi
 sleep 1
 poweroff
