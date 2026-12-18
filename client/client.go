@@ -38,9 +38,10 @@ type Client struct {
 	Token string
 	HTTP  *http.Client
 
-	// Name, when set, is checked against what each address says it is, so
-	// that an address which happens to reach a different hollow — loopback
-	// on a machine running its own, say — is not mistaken for this one.
+	// Name is what the caller calls this host: a label, kept for it. It is
+	// not what tells one hollow from another — a host can be filed under any
+	// name. The token is: an address that reaches a different hollow, such as
+	// loopback on a machine running its own, refuses it.
 	Name string
 
 	mu   sync.Mutex
@@ -152,6 +153,8 @@ func Hello(ctx context.Context, base string) (api.Hello, error) {
 
 // Base is the address in use, working one out if there is none yet: every
 // address is asked at once, and the earliest in the list that answers wins.
+// A host with one address is not asked first: the request that follows says
+// what is wrong with it better than a probe would.
 func (c *Client) Base(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	base := c.base
@@ -166,54 +169,114 @@ func (c *Client) Base(ctx context.Context) (string, error) {
 		c.setBase(c.URLs[0])
 		return c.URLs[0], nil
 	}
-	// Two rounds: a mesh path that is changing under us (relay to direct,
-	// a laptop waking) can drop the first probe and answer the second.
+	return c.find(ctx)
+}
+
+// Reachable asks the host's addresses now, whatever answered before, and
+// reports the one to use: the earliest in the list where this host answers
+// and takes the token. It is an error when none does.
+func (c *Client) Reachable(ctx context.Context) (string, error) {
+	if len(c.URLs) == 0 {
+		return "", errors.New("no address for this host")
+	}
+	return c.find(ctx)
+}
+
+// errRefused is an address where a hollow answers and refuses the token.
+var errRefused = errors.New("refused the token")
+
+// find probes until an address answers. Two rounds: a mesh path that is
+// changing under us (relay to direct, a laptop waking) can drop the first
+// probe and answer the second.
+func (c *Client) find(ctx context.Context) (string, error) {
+	refused := false
 	for round := 0; round < 2; round++ {
-		if b, ok := c.probe(ctx); ok {
+		b, errs := c.probe(ctx)
+		if b != "" {
 			return b, nil
 		}
-		if ctx.Err() != nil {
-			return "", ctx.Err()
+		refused = false
+		for _, err := range errs {
+			refused = refused || errors.Is(err, errRefused)
 		}
-		time.Sleep(700 * time.Millisecond)
+		if refused {
+			break // the same token gets the same answer
+		}
+		if round == 0 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(700 * time.Millisecond):
+			}
+		}
+	}
+	c.setBase("")
+	if refused {
+		return "", fmt.Errorf("a hollow answers at %s but refuses the token: it is another host, or this one has a new token", strings.Join(c.URLs, ", "))
 	}
 	return "", fmt.Errorf("host unreachable at %s", strings.Join(c.URLs, ", "))
 }
 
-// probe asks every address at once; the earliest in the list that answers,
-// as the right host, wins, and it stops as soon as every address ahead of
-// that one has been heard from.
-func (c *Client) probe(ctx context.Context) (string, bool) {
+// ask finds out whether this host is at one address: a hollow answers there,
+// and it takes the token.
+func (c *Client) ask(ctx context.Context, base string) error {
+	if _, err := Hello(ctx, base); err != nil {
+		return err
+	}
+	if c.Token == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/images", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("User-Agent", UserAgent)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return fmt.Errorf("%s: %w", base, errRefused)
+	case resp.StatusCode >= 400:
+		return fmt.Errorf("%s: HTTP %d", base, resp.StatusCode)
+	}
+	return nil
+}
+
+// probe asks every address at once; the earliest in the list where this
+// host answers wins, and it stops as soon as every address ahead of that one
+// has been heard from. With none, it returns what each address said.
+func (c *Client) probe(ctx context.Context) (string, []error) {
 	type answer struct {
 		i   int
 		err error
 	}
 	ch := make(chan answer, len(c.URLs))
 	for i, u := range c.URLs {
-		go func(i int, u string) {
-			h, err := Hello(ctx, u)
-			if err == nil && c.Name != "" && h.Name != c.Name {
-				err = fmt.Errorf("%s is %s, not %s", u, h.Name, c.Name)
-			}
-			ch <- answer{i, err}
-		}(i, u)
+		go func(i int, u string) { ch <- answer{i, c.ask(ctx, u)} }(i, u)
 	}
-	ok := make([]bool, len(c.URLs))
+	errs := make([]error, len(c.URLs))
 	done := make([]bool, len(c.URLs))
 	for range c.URLs {
 		a := <-ch
-		done[a.i], ok[a.i] = true, a.err == nil
+		done[a.i], errs[a.i] = true, a.err
 		for i := range c.URLs {
-			if ok[i] {
+			if done[i] && errs[i] == nil {
 				c.setBase(c.URLs[i])
-				return c.URLs[i], true
+				return c.URLs[i], nil
 			}
 			if !done[i] {
 				break
 			}
 		}
 	}
-	return "", false
+	return "", errs
 }
 
 func (c *Client) setBase(b string) {
@@ -221,9 +284,6 @@ func (c *Client) setBase(b string) {
 	c.base = b
 	c.mu.Unlock()
 }
-
-// Reachable reports which address answered, working it out if need be.
-func (c *Client) Reachable(ctx context.Context) (string, error) { return c.Base(ctx) }
 
 func isNetErr(err error) bool {
 	var ne net.Error
