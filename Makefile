@@ -7,6 +7,7 @@
 #
 #   make service    run the host as a systemd service, surviving reboots (Linux)
 #   make ship HOST=user@box   build for linux/amd64 and install it there as a service, over ssh
+#   make release    the binaries a GitHub release carries, in ./build/release
 
 BINARY  := hollow
 BUILD   := build
@@ -15,6 +16,23 @@ AGENTS  := internal/host/agents
 VERSION := $(shell git describe --tags --match 'v*' --dirty --always 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
+# A host carries the agent its desks run: the guest has the host's own
+# architecture, under KVM and under Apple's Virtualization framework alike.
+HOSTOS   := $(shell go env GOOS)
+HOSTARCH := $(shell go env GOARCH)
+
+# On a Mac the binary starts VMs only when it is signed with the
+# virtualization entitlement. With a Developer ID on this machine it is
+# signed with that and notarized, so it runs on any Mac it is copied to;
+# without one it is signed ad hoc, which holds on this machine only.
+ENTITLEMENTS   := cmd/hollow/hollow.entitlements
+BUNDLE_ID      := dev.justin06lee.hollow
+NOTARY_PROFILE ?= justin06lee
+SIGN_ID        := $(shell security find-identity -v -p codesigning 2>/dev/null | awk '/"Developer ID Application: / { print $$2; exit }')
+RELEASE        := $(BUILD)/release
+# The Mac host runs on macOS 13 and later, whatever it is built on.
+MACENV         := CGO_ENABLED=1 CGO_CFLAGS=-mmacosx-version-min=13.0 CGO_LDFLAGS=-mmacosx-version-min=13.0
+
 # /usr/local/bin when this machine lets us write there, ~/.local/bin otherwise.
 PREFIX ?= $(shell if [ -w /usr/local/bin ]; then echo /usr/local; else echo $(HOME)/.local; fi)
 BINDIR := $(PREFIX)/bin
@@ -22,8 +40,38 @@ BINDIR := $(PREFIX)/bin
 # Command lines of the hosts `make update` stopped, so it can start them again.
 RESTART := .make-restart
 
-.PHONY: all agent build build-linux install uninstall update service unservice ship \
+.PHONY: all build build-linux install uninstall update service unservice ship release \
         test race fmt vet check clean stop-host start-host check-path
+
+# Each host is built around the one agent in $(AGENTS), so no two of these
+# recipes may run at once.
+.NOTPARALLEL:
+
+# agent,ARCH: the guest agent for linux/ARCH, and only that one, where the
+# host's build embeds it.
+define agent
+	@mkdir -p $(AGENTS)
+	@rm -f $(AGENTS)/hollow-agent-*
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(1) go build -trimpath -ldflags '$(LDFLAGS)' \
+		-o $(AGENTS)/hollow-agent-linux-$(1) ./cmd/hollow-agent
+endef
+
+# sign,FILE: sign a Mac binary so that it may start VMs, and have Apple
+# notarize it. A bare binary cannot hold the ticket; macOS looks it up.
+define sign
+	@if [ -n "$(SIGN_ID)" ]; then \
+		codesign --force --options runtime --timestamp --identifier $(BUNDLE_ID) \
+			--entitlements $(ENTITLEMENTS) --sign "$(SIGN_ID)" $(1) || exit 1; \
+		echo "  notarizing $(1)"; \
+		rm -f $(1).zip; ditto -c -k $(1) $(1).zip; \
+		xcrun notarytool submit $(1).zip --keychain-profile $(NOTARY_PROFILE) --wait 2>&1 | tee $(1).notary; \
+		ok=1; grep -q 'status: Accepted' $(1).notary && ok=0; rm -f $(1).zip $(1).notary; \
+		[ $$ok = 0 ] || { echo "  $(1) was not notarized (xcrun notarytool log <id> --keychain-profile $(NOTARY_PROFILE) says why)"; exit 1; }; \
+	else \
+		echo "  no Developer ID on this machine: signing $(1) ad hoc, which holds here only"; \
+		codesign --force --identifier $(BUNDLE_ID) --entitlements $(ENTITLEMENTS) --sign - $(1); \
+	fi
+endef
 
 all: build install check-path
 	@echo
@@ -34,24 +82,43 @@ all: build install check-path
 	@echo "  boot a desk:       hollow new"
 	@echo
 
-# The agent runs inside the guest, so it is always built for the guest's
-# platform, whatever this machine is, and embedded into the host binary. The
-# host hands it to every desk at boot, which is why the guest image never has
-# to be rebuilt for a new agent.
-agent:
-	@mkdir -p $(AGENTS)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '$(LDFLAGS)' \
-		-o $(AGENTS)/hollow-agent-linux-amd64 ./cmd/hollow-agent
-
-build: agent
+# The agent runs inside the guest, so it is built for the guest's platform,
+# whatever this machine is, and embedded into the host binary. The host hands
+# it to every desk at boot, which is why the guest image never has to be
+# rebuilt for a new agent.
+build:
+	$(call agent,$(HOSTARCH))
 	@mkdir -p $(BUILD)
+ifeq ($(HOSTOS),darwin)
+	$(MACENV) go build -trimpath -ldflags '$(LDFLAGS)' -o $(BUILD)/$(BINARY) ./cmd/hollow
+	$(call sign,$(BUILD)/$(BINARY))
+else
 	go build -trimpath -ldflags '$(LDFLAGS)' -o $(BUILD)/$(BINARY) ./cmd/hollow
+endif
 
-# The host binary for the machine that runs the VMs, which is Linux.
-build-linux: agent
+# The host binary for a Linux machine with KVM, from wherever this is run.
+build-linux:
+	$(call agent,amd64)
 	@mkdir -p $(BUILD)
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '$(LDFLAGS)' \
 		-o $(BUILD)/$(BINARY)-linux-amd64 ./cmd/hollow
+
+# What a release carries: the host for Linux machines with KVM, and the host
+# for Macs with Apple silicon, signed and notarized. Run on such a Mac, since
+# the Mac host links Apple's framework; nothing here publishes anything.
+release:
+	@[ "$(HOSTOS)/$(HOSTARCH)" = darwin/arm64 ] || { echo "make release runs on a Mac with Apple silicon: the Mac host is built against Apple's Virtualization framework"; exit 1; }
+	@[ -n "$(SIGN_ID)" ] || { echo "make release needs a Developer ID Application identity: an ad hoc signature does not hold on another Mac"; exit 1; }
+	@case "$(VERSION)" in *-dirty|*-g*) echo "  note: $(VERSION) is not a tagged commit";; esac
+	@rm -rf $(RELEASE) && mkdir -p $(RELEASE)
+	$(call agent,amd64)
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '$(LDFLAGS)' \
+		-o $(RELEASE)/$(BINARY)-linux-amd64 ./cmd/hollow
+	$(call agent,arm64)
+	$(MACENV) go build -trimpath -ldflags '$(LDFLAGS)' \
+		-o $(RELEASE)/$(BINARY)-darwin-arm64 ./cmd/hollow
+	$(call sign,$(RELEASE)/$(BINARY)-darwin-arm64)
+	@echo; echo "  hollow $(VERSION), in $(RELEASE):"; cd $(RELEASE) && shasum -a 256 $(BINARY)-* | sed 's/^/    /'
 
 install: build
 	@mkdir -p $(BINDIR)
