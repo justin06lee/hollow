@@ -10,6 +10,8 @@ package image
 //
 // linuxRecipe numbers this script. Bump it whenever the script changes what a
 // desk has, so that hosts with an image built from an older one can say so.
+// What the script says while it runs is not that: the lines it writes to the
+// console as "hollow: …" are read by the host as progress (provisionPercent).
 //
 // Alpine, because it is the smallest thing that has a package for everything
 // here. Idle, the whole desk is well under a hundred megabytes; the browser
@@ -19,23 +21,39 @@ const linuxRecipe = 3
 const linuxProvision = `#!/bin/sh
 cat > /root/hollow-provision.sh <<'BODY'
 set -eu
-echo "hollow: provisioning alpine $(cat /etc/alpine-release)"
+set -o pipefail
+# Each step is said on the console too, where the host reads how far this is.
+say() {
+	echo "hollow: $*"
+	if [ -n "${CON:-}" ]; then echo "hollow: $*" > "$CON" 2>/dev/null || true; fi
+}
+say "provisioning alpine $(cat /etc/alpine-release)"
 
 # A guest with no clock device (Apple's Virtualization framework has none)
 # starts in 1970, and every TLS certificate looks invalid; set it first.
-echo "hollow: setting the clock"
+say "setting the clock"
 timeout 20 ntpd -nqp pool.ntp.org >/dev/null 2>&1 || timeout 20 ntpd -nqp time.apple.com >/dev/null 2>&1 || true
 
 if ! grep -q '^[^#].*/community' /etc/apk/repositories; then
 	v=$(cut -d. -f1,2 /etc/alpine-release)
 	echo "https://dl-cdn.alpinelinux.org/alpine/v$v/community" >> /etc/apk/repositories
 fi
-echo "hollow: installing packages"
+say "installing packages"
 apk update
+# apk names each package as "(12/345) Installing …": most of the build's
+# time is here, so that count is passed on.
 apk add --no-cache xvfb xdotool openbox xterm ffmpeg chromium \
 	font-dejavu font-noto font-noto-emoji font-noto-cjk dbus doas sudo curl \
 	xsetroot xrandr xset xdpyinfo xclip mesa-dri-gallium \
-	bash coreutils findutils grep sed git python3 jq file unzip
+	bash coreutils findutils grep sed git python3 jq file unzip 2>&1 |
+	while IFS= read -r line; do
+		echo "$line"
+		case "$line" in
+		"("*"/"*") Installing "*)
+			n=${line%%)*}; n=${n#(}; n=${n##* }
+			say "installing packages (${n%%/*} of ${n##*/})" ;;
+		esac
+	done
 
 # Chromium's own flags, for however it is started: no first-run questions,
 # and no keyring prompt that no one is there to answer.
@@ -44,7 +62,7 @@ cat > /etc/chromium/chromium.conf <<'CHROMIUM'
 CHROMIUM_FLAGS="--no-first-run --no-default-browser-check --password-store=basic --hide-crash-restore-bubble"
 CHROMIUM
 
-echo "hollow: creating the bot user"
+say "creating the bot user"
 if ! id bot >/dev/null 2>&1; then
 	adduser -D -s /bin/sh bot
 fi
@@ -53,7 +71,7 @@ chmod 440 /etc/sudoers.d/bot
 mkdir -p /etc/doas.d
 echo "permit nopass bot" > /etc/doas.d/bot.conf
 
-echo "hollow: installing the session"
+say "installing the session"
 cat > /usr/local/bin/hollow-session <<'SESSION'
 #!/bin/sh
 # hollow-session: bring up the display, fetch the agent from the host, run it.
@@ -159,17 +177,17 @@ rc-update add hollow default || ln -sf /etc/init.d/hollow /etc/runlevels/default
 rc-update add dbus default || ln -sf /etc/init.d/dbus /etc/runlevels/default/dbus || true
 [ -e /etc/runlevels/default/hollow ]
 
-echo "hollow: retiring cloud-init"
+say "retiring cloud-init"
 mkdir -p /etc/cloud
 touch /etc/cloud/cloud-init.disabled
-echo "hollow: done"
+say "done"
 BODY
 
 # the host reads the console: a serial port under QEMU, a virtio console
 # under Apple's Virtualization framework
 CON=/dev/ttyS0
 [ -c /dev/hvc0 ] && CON=/dev/hvc0
-if sh /root/hollow-provision.sh > /root/hollow-provision.log 2>&1; then
+if CON=$CON sh /root/hollow-provision.sh > /root/hollow-provision.log 2>&1; then
 	echo "HOLLOW-PROVISION-OK" > $CON
 else
 	echo "HOLLOW-PROVISION-FAILED (see /root/hollow-provision.log)" > $CON

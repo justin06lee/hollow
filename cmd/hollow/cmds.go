@@ -129,7 +129,7 @@ func cmdPull(ctx context.Context, args []string) error {
 		return err
 	}
 	img, err := c.PullAndWait(ctx, osName, func(img api.Image) {
-		fmt.Fprintf(os.Stderr, "\r\033[K  %-13s %s", img.State, img.Progress)
+		fmt.Fprintf(os.Stderr, "\r\033[K  %-13s %3d%%  %s", img.State, img.Percent, img.Progress)
 	})
 	fmt.Fprint(os.Stderr, "\r\033[K")
 	if err != nil {
@@ -143,7 +143,7 @@ func cmdNew(ctx context.Context, args []string) error {
 	fs := newFlags("new", "new [flags]")
 	osName := fs.String("os", "linux", "guest os")
 	name := fs.String("name", "", "a label for the desk")
-	mem := fs.Int("mem", 0, "memory in MB (default 768)")
+	mem := fs.Int("mem", 0, "memory in MB (default 1024)")
 	cpus := fs.Int("cpus", 0, "virtual cpus (default 2)")
 	size := fs.String("size", "", "screen size, WxH (default 1280x800)")
 	noWait := fs.Bool("no-wait", false, "return as soon as the VM starts, before the desk can be driven")
