@@ -56,6 +56,11 @@ func cmdServe(ctx context.Context, args []string) error {
 	}
 
 	dir := *state
+	unlock, err := host.Lock(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	token, err := host.Token(dir)
 	if err != nil {
 		return fmt.Errorf("token: %w", err)
@@ -185,7 +190,7 @@ func imageLine(img api.Image) string {
 	case api.ImageFailed:
 		return "failed: " + img.Error + " — run: hollow pull " + img.OS
 	default:
-		return img.State + ": " + img.Progress
+		return fmt.Sprintf("%s: %s (%d%%)", img.State, img.Progress, img.Percent)
 	}
 }
 
@@ -209,33 +214,60 @@ func cmdConnect(ctx context.Context, args []string) error {
 	name := fs.String("name", "", "what clients should call this host (default: its hostname)")
 	state := fs.String("state", host.DefaultDir(), "the host's state directory")
 	asJSON := fs.Bool("json", false, "print JSON: the code, name, and addresses")
+	port := fs.Int("port", defaultPort(), "the port the host on this machine listens on")
+	wait := fs.Duration("wait", 0, "wait this long for the host to answer, and fail if it has not (for a program that just started it)")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: hollow connect [--url URL]... [--json]\n\nPrints a connect code for the host on this machine: its name, every address it\nanswers at, and its token, in one string for bangboo host add or HOLLOW_CONNECT.")
+		fmt.Fprintln(os.Stderr, "usage: hollow connect [--url URL]... [--port N] [--wait 30s] [--json]\n\nPrints a connect code for the host on this machine: its name, every address it\nanswers at, and its token, in one string for bangboo host add or HOLLOW_CONNECT.")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	token, err := host.ReadToken(*state)
-	if err != nil {
-		return fmt.Errorf("no host state in %s (%v); has `hollow serve` run here?", *state, err)
-	}
 	info := connectInfo{Name: *name}
 	// The running host knows where it listens; ask it. Without one, work it
-	// out the same way it would.
-	var urls []string
-	c := client.New(fmt.Sprintf("http://127.0.0.1:%d", defaultPort()), token)
-	sctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	if st, err := c.Status(sctx); err == nil {
-		urls = st.URLs
-		info.Version = st.Version
-		if info.Name == "" {
-			info.Name = st.Name
+	// out the same way it would — unless told to wait for one, which is how a
+	// program that just started a host learns it is up.
+	var (
+		token string
+		urls  []string
+		err   error
+	)
+	deadline := time.Now().Add(*wait)
+	for {
+		answered := false
+		if token, err = host.ReadToken(*state); err == nil {
+			c := client.New(fmt.Sprintf("http://127.0.0.1:%d", *port), token)
+			sctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			st, serr := c.Status(sctx)
+			cancel()
+			if answered = serr == nil; answered {
+				urls = st.URLs
+				info.Version = st.Version
+				if info.Name == "" {
+					info.Name = st.Name
+				}
+			} else {
+				err = serr
+			}
 		}
-	} else {
-		urls = host.URLs(defaultPort(), nil)
+		if answered || *wait <= 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("no host answered on port %d with the token in %s within %s: %v", *port, *state, *wait, err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
-	cancel()
+	if token == "" {
+		return fmt.Errorf("no host state in %s (%v); has `hollow serve` run here?", *state, err)
+	}
+	if urls == nil {
+		urls = host.URLs(*port, nil)
+	}
 	if info.Name == "" {
 		info.Name = host.Hostname()
 	}

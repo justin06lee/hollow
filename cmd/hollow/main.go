@@ -46,7 +46,7 @@ const usage = `hollow — computers for bots.
 host:
   hollow serve    [flags]                 run the host: images, desks, the API
   hollow service  install|uninstall|status   run it as a systemd service (Linux, root)
-  hollow connect  [--url URL] [--json]    print a connect code for the host on this machine
+  hollow connect  [--url URL] [--json] [--wait 30s]   print a connect code for the host on this machine
 
 client:
   hollow status                           what the host has

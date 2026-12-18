@@ -219,9 +219,13 @@ func (l *Listeners) Close() {
 	}
 }
 
-// URLs is where a client can reach this host: every mesh address on port
-// (bound by us or forwarded to us by a mesh daemon) and every fixed
-// non-loopback address, then loopback last, for a client on this machine.
+// URLs is where a client can reach this host. Left to itself (no fixed
+// addresses) that is every mesh address on port — bound by us, or forwarded
+// to us by a mesh daemon — and then loopback, for a client on this machine.
+// Told where to listen, it is exactly those addresses and no others: a host
+// kept to loopback does not hand out a mesh address it will not answer at.
+// An address that means "everywhere" (0.0.0.0, or no host at all) is
+// everywhere this machine is on a mesh.
 func URLs(port int, fixed []string) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -232,19 +236,35 @@ func URLs(port int, fixed []string) []string {
 			out = append(out, u)
 		}
 	}
-	for _, ip := range MeshAddrs() {
-		add(net.JoinHostPort(ip.String(), fmt.Sprint(port)))
+	mesh := func(port string) {
+		for _, ip := range MeshAddrs() {
+			add(net.JoinHostPort(ip.String(), port))
+		}
 	}
+	if len(fixed) == 0 {
+		mesh(fmt.Sprint(port))
+		add(fmt.Sprintf("127.0.0.1:%d", port))
+		return out
+	}
+	var loop []string
 	for _, a := range fixed {
 		h, p, err := net.SplitHostPort(a)
 		if err != nil {
 			continue
 		}
-		if ip := net.ParseIP(h); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
-			continue
+		ip := net.ParseIP(h)
+		switch {
+		case h == "" || (ip != nil && ip.IsUnspecified()):
+			mesh(p)
+			loop = append(loop, net.JoinHostPort("127.0.0.1", p))
+		case ip != nil && ip.IsLoopback():
+			loop = append(loop, net.JoinHostPort(h, p))
+		default:
+			add(net.JoinHostPort(h, p))
 		}
-		add(net.JoinHostPort(h, p))
 	}
-	add(fmt.Sprintf("127.0.0.1:%d", port))
+	for _, a := range loop {
+		add(a)
+	}
 	return out
 }
