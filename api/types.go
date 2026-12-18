@@ -59,12 +59,16 @@ const (
 // Image is a golden image for one guest OS: the thing every desk of that OS
 // is cloned from.
 type Image struct {
-	OS       string    `json:"os"`
-	State    string    `json:"state"`
-	Progress string    `json:"progress,omitempty"`
-	Error    string    `json:"error,omitempty"`
-	Size     int64     `json:"size,omitempty"`
-	Updated  time.Time `json:"updated,omitempty"`
+	OS       string `json:"os"`
+	State    string `json:"state"`
+	Progress string `json:"progress,omitempty"`
+	// Percent is how far a pull is, 0 to 100, over the whole of it: the
+	// download, the first boot, the flattening. An estimate that only goes
+	// up; it is there for a progress bar. Zero when nothing is being built.
+	Percent int       `json:"percent,omitempty"`
+	Error   string    `json:"error,omitempty"`
+	Size    int64     `json:"size,omitempty"` // bytes the golden disk takes on the host
+	Updated time.Time `json:"updated,omitempty"`
 
 	// Recipe is the version of the provisioning script the image was built
 	// with. Outdated means this hollow has a newer one: the image still

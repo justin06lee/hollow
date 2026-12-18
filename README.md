@@ -20,7 +20,8 @@ recording.
 
 It is the bottom of three pieces, and each works on its own:
 
-- **hollow** owns the VMs and the API. Run it on any Linux box with KVM.
+- **hollow** owns the VMs and the API. Run it on any Linux box with KVM, or
+  on a Mac with Apple silicon.
 - [bangboo](https://github.com/justin06lee/bangboo) is what an agent talks to.
   It is an MCP server and a CLI over any number of hollow hosts.
 - [phaethon](https://github.com/justin06lee/phaethon) is the one thing to
@@ -29,7 +30,10 @@ It is the bottom of three pieces, and each works on its own:
 
 A desk is 1 GB by default and idles at under a hundred megabytes of that.
 Compressed swap lets it behave like a machine twice its size when a heavy
-page loads. Memory it frees goes back to the host.
+page loads. Under KVM, memory it frees goes back to the host. On a Mac it
+does not: a desk grows to the memory it was given (about 600 MB once booted,
+all of it once the browser has been used) and keeps it until it is stopped,
+so ask for less (`--mem`, `mem_mb`) on a Mac that is short of it.
 
 ## Install
 
@@ -39,19 +43,36 @@ The quickest way is phaethon, which installs hollow on a machine for you:
 phaethon host add tenet          # any Linux machine with KVM that ssh reaches
 ```
 
-On its own, from a clone:
+On its own, take the binary for the machine from the
+[latest release](https://github.com/justin06lee/hollow/releases/latest). It
+is one file with the guest agent inside it, and it needs nothing else
+installed first:
+
+| File | For |
+|---|---|
+| `hollow-linux-amd64` | An x86_64 Linux machine with `/dev/kvm`. Static. QEMU is installed for you if it is missing. |
+| `hollow-darwin-arm64` | A Mac with Apple silicon, macOS 13 or later. Signed and notarized, with the entitlement that lets it start VMs, so it runs as downloaded: `chmod +x` and go. |
+
+```sh
+curl -L -o hollow https://github.com/justin06lee/hollow/releases/latest/download/hollow-linux-amd64
+chmod +x hollow && sudo ./hollow service install
+```
+
+Or from a clone, which needs Go 1.26 or newer:
 
 ```sh
 make                             # build hollow, with the guest agent inside it, and install it
 make ship HOST=root@tenet.makima # or: build for linux/amd64 and install it there as a service
 ```
 
-Needs Go 1.26 or newer to build. A host needs an x86_64 Linux machine with
-`/dev/kvm`. QEMU is installed for you if it is missing.
+On a Mac, `make` signs the binary with the virtualization entitlement: with
+your Developer ID, notarized, when the machine has one, and ad hoc otherwise,
+which holds on that machine only. `make release` builds the two release
+files into `build/release` and prints their SHA-256 digests.
 
 ## Run a host
 
-On the machine that will run the VMs:
+On the Linux machine that will run the VMs:
 
 ```sh
 sudo hollow service install
@@ -72,8 +93,15 @@ hollow pull linux
 
 This downloads Alpine's cloud image and checks its checksum. It boots the
 image once with a provisioning script and keeps the flattened result as the
-golden image. That takes a few minutes, and every desk after that is a
-copy-on-write clone that boots in about twenty seconds.
+golden image. That takes a few minutes on a fast connection and a quarter
+of an hour on a slow one, since nearly all of it is downloading: 83 MB of
+Alpine, then about three hundred packages, the browser among them. It says
+how far it is as it goes. The image takes about 2.5 GB on disk. Every desk
+after that is a copy-on-write clone that boots in about twenty seconds.
+
+On a Mac there is no service to install and nothing else to have: desks run
+under Apple's Virtualization framework, which macOS already has. Run
+`hollow serve`, then `hollow pull linux` once.
 
 ```sh
 hollow service status          # is it running, and answering
@@ -89,12 +117,17 @@ hollow serve
 
 | Flag | What it does |
 |---|---|
-| `--addr HOST:PORT,...` | Listen exactly here, instead of loopback plus every mesh address. |
+| `--addr HOST:PORT,...` | Listen exactly here, instead of loopback plus every mesh address. Connect codes then list exactly these. |
 | `--port 7070` | The port for the default addresses. `HOLLOW_PORT` does the same. |
 | `--state DIR` | Where images, desks and the token live. `HOLLOW_HOME` does the same. |
 | `--advertise URL` | A URL to put first in connect codes. |
 | `--idle 2h` | Stop desks nobody has used for this long. The default, 0, never stops them. |
 | `--quiet` | Print nothing but errors. |
+| `--with-stdin` | Stop when stdin closes. For a program that starts a host and owns its life: when the program goes, however it goes, the host and its desks go with it. |
+
+A state directory belongs to one host. A second `hollow serve` on the same
+one is refused; give it a `--state` and a port of its own and the two run
+side by side, each with its own token, images and desks.
 
 ## Where it listens
 
@@ -118,6 +151,12 @@ token, in one string:
 hollow connect --url http://tenet.makima:7070    # --url puts that address first
 ```
 
+It asks the host running on this machine where it answers. `--port` says
+which port that host is on, when it is not 7070. `--json` prints the code
+with the name and addresses as JSON. `--wait 30s` waits that long for the
+host to answer and fails if it has not, which is how a program that just
+started a host learns it is up.
+
 Give it to bangboo on the machine where agents run:
 
 ```sh
@@ -125,8 +164,8 @@ bangboo host add hollow1-…
 ```
 
 Or set it for the hollow CLI with `export HOLLOW_CONNECT=hollow1-…`. A
-client uses the first address in the code that answers as the right host,
-and moves to another when that one stops answering. phaethon does all of
+client uses the first address in the code where a hollow answers and takes
+the token, and moves to another when that one stops answering. phaethon does all of
 this for you.
 
 ## Use a desk from the command line
@@ -247,7 +286,7 @@ download.
 |---|---|
 | `GET /v1/hello` | That a hollow is here, its version and name. It needs no token, which is how scans find hosts. |
 | `GET /v1/status` | Version, capacity, addresses, images, desk count. |
-| `GET /v1/images` · `GET /v1/images/{os}` · `POST /v1/images/{os}/pull` | Golden images and their state. A pull returns at once, so poll it. |
+| `GET /v1/images` · `GET /v1/images/{os}` · `POST /v1/images/{os}/pull` | Golden images and their state. A pull returns at once, so poll it: `state` goes from `pulling` through `provisioning` to `ready` or `failed`, with `progress` as a line to show and `percent` from 0 to 100 for a bar. |
 | `GET /v1/desks` · `POST /v1/desks` | List desks, or boot one from a `DeskSpec`. A name already in use gets a 409. |
 | `GET /v1/desks/{id}` · `DELETE /v1/desks/{id}` | One desk, by id or name, or stop it. |
 | `GET /v1/desks/{id}/screenshot` | PNG. The query takes `x,y,w,h` for a region, `fit=WxH` to scale, `settle=MS` to wait for the screen to stop changing, and `format=jpeg`. |
@@ -307,8 +346,9 @@ removes the question.
   silicon.** On a Mac, desks run under Apple's Virtualization framework
   (backend `vz`): ARM Alpine, raw disks cloned on APFS, the agent on each
   desk's ISO, and the hollow binary must be signed with the
-  `com.apple.security.virtualization` entitlement. macOS and Windows guests
-  can follow; neither is here yet.
+  `com.apple.security.virtualization` entitlement, which the release's
+  binary and `make` both see to. macOS and Windows guests can follow;
+  neither is here yet.
 - **Desks do not survive the host.** A desk is a running VM and nothing else.
   Restarting or upgrading hollow stops them. Persistent homes are the next
   thing to add.

@@ -80,6 +80,7 @@ func New(dir string, b backend.Backend) *Manager {
 		case api.ImagePulling, api.ImageProvisioning:
 			rec.State = api.ImageFailed
 			rec.Error = "interrupted; pull again"
+			rec.Progress, rec.Percent = "", 0
 		case api.ImageReady:
 			if _, err := os.Stat(filepath.Join(m.osDir(osName), rec.Golden)); err != nil {
 				rec.State = api.ImageMissing
@@ -216,14 +217,14 @@ func (m *Manager) Pull(osName string) error {
 		return err
 	}
 	m.jobs[osName] = true
-	rec.State, rec.Progress, rec.Error = api.ImagePulling, "starting", ""
+	rec.State, rec.Progress, rec.Error, rec.Percent = api.ImagePulling, "starting", "", 0
 	go func() {
 		err := m.pullLinux(context.Background())
 		m.mu.Lock()
 		delete(m.jobs, osName)
 		m.mu.Unlock()
 		if err != nil {
-			m.set(osName, func(r *record) { r.State, r.Progress, r.Error = api.ImageFailed, "", err.Error() })
+			m.set(osName, func(r *record) { r.State, r.Progress, r.Error, r.Percent = api.ImageFailed, "", err.Error(), 0 })
 		}
 	}()
 	return nil
@@ -243,10 +244,51 @@ func (m *Manager) set(osName string, change func(*record)) {
 	}
 }
 
-func (m *Manager) progress(osName, state string) func(string) {
-	return func(line string) {
-		m.set(osName, func(r *record) { r.State, r.Progress, r.Error = state, line, "" })
+// progress reports where a pull is: a line worth showing, and how far along
+// the whole pull that is. The percentage never goes back.
+func (m *Manager) progress(osName, state string) func(line string, percent int) {
+	return func(line string, percent int) {
+		m.set(osName, func(r *record) {
+			r.State, r.Progress, r.Error = state, line, ""
+			r.Percent = max(r.Percent, min(percent, 99))
+		})
 	}
+}
+
+// A pull, as shares of a progress bar. The download and the packages the
+// first boot installs are nearly all of the time, and both depend on the
+// network, so they get nearly all of the bar.
+const (
+	pctDownload  = 2  // the base image: 2 to 28
+	pctUnpacked  = 30 // the first boot starts
+	pctPackages  = 34 // installing packages: 34 to 92
+	pctInstalled = 92
+	pctFlatten   = 98
+)
+
+// provisionPercent places a line the provisioning script said on the bar.
+func provisionPercent(line string) int {
+	switch {
+	case strings.HasPrefix(line, "installing packages"):
+		var n, of int
+		if _, err := fmt.Sscanf(strings.TrimPrefix(line, "installing packages"), " (%d of %d)", &n, &of); err == nil && of > 0 {
+			return pctPackages + (pctInstalled-pctPackages)*min(n, of)/of
+		}
+		return pctPackages
+	case strings.HasPrefix(line, "provisioning"):
+		return pctUnpacked + 1
+	case line == "setting the clock":
+		return pctUnpacked + 2
+	case line == "creating the bot user":
+		return pctInstalled + 1
+	case line == "installing the session":
+		return pctInstalled + 2
+	case line == "retiring cloud-init":
+		return pctInstalled + 4
+	case line == "done":
+		return pctInstalled + 5
+	}
+	return pctUnpacked
 }
 
 // GC removes golden disks that are neither current nor under a running
@@ -310,7 +352,7 @@ func (m *Manager) pullLinux(ctx context.Context) error {
 	src := m.backend.Base()
 	report := m.progress(osName, api.ImagePulling)
 
-	report("fetching checksum")
+	report("fetching checksum", 0)
 	want, err := fetchSHA512(ctx, src.URL+".sha512")
 	if err != nil {
 		return fmt.Errorf("checksum: %w", err)
@@ -324,12 +366,20 @@ func (m *Manager) pullLinux(ctx context.Context) error {
 	}
 	have := ""
 	if fileExists(base) {
-		report("checking the base image already here")
+		report("checking the base image already here", 1)
 		have, _ = fileSHA512(base)
 	}
 	if have != want {
-		report("downloading alpine")
-		if err := download(ctx, src.URL, base, want, report); err != nil {
+		report("downloading alpine", pctDownload)
+		err := download(ctx, src.URL, base, want, func(done, total int64) {
+			if total <= 0 {
+				report(fmt.Sprintf("downloading (%d MB)", done>>20), pctDownload)
+				return
+			}
+			report(fmt.Sprintf("downloading %d%% (%d of %d MB)", done*100/total, done>>20, total>>20),
+				pctDownload+int(int64(pctUnpacked-2-pctDownload)*done/total))
+		})
+		if err != nil {
 			return fmt.Errorf("download: %w", err)
 		}
 		os.Remove(base + ".disk")
@@ -339,7 +389,7 @@ func (m *Manager) pullLinux(ctx context.Context) error {
 	if src.Unpack != nil {
 		disk = base + ".disk"
 		if !fileExists(disk) {
-			report("unpacking alpine")
+			report("unpacking alpine", pctUnpacked-2)
 			if err := src.Unpack(base, disk); err != nil {
 				os.Remove(disk)
 				return fmt.Errorf("unpack: %w", err)
@@ -348,7 +398,7 @@ func (m *Manager) pullLinux(ctx context.Context) error {
 	}
 
 	report = m.progress(osName, api.ImageProvisioning)
-	report("preparing the first boot")
+	report("preparing the first boot", pctUnpacked-1)
 	build := filepath.Join(dir, "build."+m.backend.DiskExt())
 	os.Remove(build)
 	if err := m.backend.CreateOverlay(disk, build, goldenSizeGB); err != nil {
@@ -383,7 +433,7 @@ func (m *Manager) pullLinux(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	report("first boot: waiting for the guest")
+	report("first boot: waiting for the guest", pctUnpacked)
 
 	console := filepath.Join(buildDir, "console.log")
 	deadline := time.After(provisionTimeout)
@@ -402,7 +452,7 @@ wait:
 			return ctx.Err()
 		case <-tick.C:
 			if line := lastHollowLine(console); line != "" {
-				report("first boot: " + line)
+				report("first boot: "+line, provisionPercent(line))
 			}
 		}
 	}
@@ -418,18 +468,15 @@ wait:
 
 	// Flatten: a golden disk that stands alone does not care what happens
 	// to the base it was made from.
-	report("finishing: flattening the disk")
+	report("finishing: flattening the disk", pctFlatten)
 	name := fmt.Sprintf("golden-%d.%s", time.Now().Unix(), m.backend.DiskExt())
 	if err := m.backend.Flatten(ctx, build, filepath.Join(dir, name)); err != nil {
 		os.Remove(filepath.Join(dir, name))
 		return err
 	}
-	size := int64(0)
-	if st, err := os.Stat(filepath.Join(dir, name)); err == nil {
-		size = st.Size()
-	}
+	size := onDisk(filepath.Join(dir, name))
 	m.set(osName, func(r *record) {
-		r.State, r.Progress, r.Error = api.ImageReady, "", ""
+		r.State, r.Progress, r.Error, r.Percent = api.ImageReady, "", "", 0
 		r.Golden, r.Recipe, r.Size = name, linuxRecipe, size
 	})
 	m.mu.Lock()

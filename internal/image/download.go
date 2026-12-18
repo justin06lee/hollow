@@ -39,8 +39,8 @@ func fetchSHA512(ctx context.Context, url string) (string, error) {
 }
 
 // download fetches url to path, verifying its SHA-512 on the way, and calls
-// progress now and then with a line worth showing.
-func download(ctx context.Context, url, path, wantSHA string, progress func(string)) error {
+// progress now and then with how much is here, and of how much (0: unknown).
+func download(ctx context.Context, url, path, wantSHA string, progress func(done, total int64)) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -75,11 +75,7 @@ func download(ctx context.Context, url, path, wantSHA string, progress func(stri
 			done += int64(n)
 			if time.Since(last) > time.Second {
 				last = time.Now()
-				if total > 0 {
-					progress(fmt.Sprintf("downloading %d%% (%d of %d MB)", done*100/total, done>>20, total>>20))
-				} else {
-					progress(fmt.Sprintf("downloading (%d MB)", done>>20))
-				}
+				progress(done, total)
 			}
 		}
 		if rerr == io.EOF {
